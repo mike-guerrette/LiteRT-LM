@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
@@ -58,6 +59,7 @@
 #include "runtime/executor/llm_executor_io_types.h"
 #include "runtime/util/convert_tensor_buffer.h"  // IWYU pragma: keep
 #include "runtime/util/file_util.h"
+#include "runtime/util/scoped_file.h"
 #include "runtime/util/status_macros.h"
 #include "runtime/util/tensor_buffer_util.h"
 #include "tflite/delegates/xnnpack/xnnpack_delegate.h"  // from @litert
@@ -131,7 +133,6 @@ constexpr absl::string_view kMaskOutName = "mask_out";
 constexpr absl::string_view kSegmentValuesName = "segment_values";
 constexpr absl::string_view kSegmentMaskName = "segment_mask";
 constexpr absl::string_view kPrevMaskName = "prev_mask";
-constexpr absl::string_view kPrevPrefix = "prev_";
 constexpr absl::string_view kFeatureStatesNamePattern = "feature_state";
 
 template <typename T>
@@ -177,15 +178,6 @@ absl::Status InitializeBuffers(std::vector<TensorBuffer>& buffers) {
 }
 
 inline int CeilIntDiv(int a, int b) { return (a + b - 1) / b; }
-
-bool IsStreamingEncoder(const std::vector<absl::string_view>& input_names) {
-  // A huristic to check if the model is a streaming model by checking if the
-  // input names contain the prev_mask name.
-  return std::any_of(input_names.begin(), input_names.end(),
-                     [](absl::string_view input_name) {
-                       return absl::StrContains(input_name, kPrevPrefix);
-                     });
-}
 
 }  // namespace
 
@@ -245,24 +237,38 @@ AudioLiteRtCompiledModelExecutor::AudioStaticEncoder::Initialize() {
       /*check_and_clean=*/true);
   if (executor_settings_.GetBackend() == Backend::GPU) {
     LITERT_ASSIGN_OR_RETURN(auto& gpu_options, options.GetGpuOptions());
-    ASSIGN_OR_RETURN(auto model_path,
-                     executor_settings_.GetModelAssets().GetPath());
-    absl::string_view model_basename = Basename(model_path);
-    auto program_cache_file = executor_settings_.GetProgramCacheFile(
+    std::string model_basename;
+    absl::StatusOr<
+        std::variant<std::string, std::shared_ptr<litert::lm::ScopedFile>>>
+        program_cache_file, weight_cache_file;
+    absl::string_view metadata_id;
+    std::string cache_key;
+    // Check if cache is explicitly disabled.
+    if (executor_settings_.GetCacheDir() != ":nocache") {
+      auto model_path =
+          executor_settings_.GetModelAssets().GetPath().value_or("");
+      model_basename = Basename(model_path);
+      program_cache_file = executor_settings_.GetProgramCacheFile(
         absl::StrCat(AudioExecutorSettings::kStaticEncoderName,
                      ExecutorSettingsBase::kMlDriftCacheSuffix),
         /*check_and_clean=*/true);
-    auto weight_cache_file = executor_settings_.GetWeightCacheFile(
+      weight_cache_file = executor_settings_.GetWeightCacheFile(
         absl::StrCat(AudioExecutorSettings::kStaticEncoderName,
                      ExecutorSettingsBase::kMlDriftCacheSuffix),
         /*check_and_clean=*/true);
+      if (!model_path.empty()) {
+        ASSIGN_OR_RETURN(metadata_id, GetFileCacheIdentifier(model_path));
+        if (program_cache_file.ok() || weight_cache_file.ok()) {
+          // Only build the cache key if cache files are used.
+          cache_key = absl::StrCat(model_basename,
+                                  AudioExecutorSettings::kStaticEncoderName,
+                                  "_", metadata_id);
+        }
+      }
+    }
     RETURN_IF_ERROR(SetGpuOptions(executor_settings_, gpu_options));
-    ASSIGN_OR_RETURN(std::string metadata_id,
-                     GetFileCacheIdentifier(model_path));
     RETURN_IF_ERROR(SetGpuCacheOptions(
-        weight_cache_file, program_cache_file,
-        absl::StrCat(model_basename, AudioExecutorSettings::kStaticEncoderName,
-                     "_", metadata_id),
+        weight_cache_file, program_cache_file, cache_key,
         /*logging_prefix=*/AudioExecutorSettings::kStaticEncoderName,
         /*cache_compiled_shaders_only=*/false, gpu_options));
     options.SetHardwareAccelerators(litert::HwAccelerators::kGpu);
@@ -387,35 +393,46 @@ AudioLiteRtCompiledModelExecutor::AudioStreamingEncoder::Initialize() {
       /*check_and_clean=*/true);
   if (executor_settings_.GetBackend() == Backend::GPU) {
     LITERT_ASSIGN_OR_RETURN(auto& gpu_options, options.GetGpuOptions());
-    ASSIGN_OR_RETURN(auto model_path,
-                     executor_settings_.GetModelAssets().GetPath());
-    absl::string_view model_basename = Basename(model_path);
-    auto program_cache_file = executor_settings_.GetProgramCacheFile(
-        absl::StrCat(AudioExecutorSettings::kStreamingEncoderName,
-                     ExecutorSettingsBase::kMlDriftCacheSuffix),
-        /*check_and_clean=*/true);
-    auto weight_cache_file = executor_settings_.GetWeightCacheFile(
-        absl::StrCat(AudioExecutorSettings::kStreamingEncoderName,
-                     ExecutorSettingsBase::kMlDriftCacheSuffix),
-        /*check_and_clean=*/true);
+    absl::string_view model_basename;
+    absl::StatusOr<
+        std::variant<std::string, std::shared_ptr<litert::lm::ScopedFile>>>
+        program_cache_file, weight_cache_file;
+    std::string cache_key;
+    // Check if cache is explicitly disabled.
+    if (executor_settings_.GetCacheDir() != ":nocache") {
+      auto model_path =
+          executor_settings_.GetModelAssets().GetPath().value_or("");
+      model_basename = Basename(model_path);
+      program_cache_file = executor_settings_.GetProgramCacheFile(
+          absl::StrCat(AudioExecutorSettings::kStreamingEncoderName,
+                       ExecutorSettingsBase::kMlDriftCacheSuffix),
+          /*check_and_clean=*/true);
+      weight_cache_file = executor_settings_.GetWeightCacheFile(
+          absl::StrCat(AudioExecutorSettings::kStreamingEncoderName,
+                       ExecutorSettingsBase::kMlDriftCacheSuffix),
+          /*check_and_clean=*/true);
+      std::string metadata_id;
+      if (!model_path.empty()) {
+        ASSIGN_OR_RETURN(metadata_id, GetFileCacheIdentifier(model_path));
+        if (program_cache_file.ok() || weight_cache_file.ok()) {
+          // Only build the cache key if cache files are used.
+          cache_key = absl::StrCat(model_basename,
+                                  AudioExecutorSettings::kAdapterName, "_",
+                                  metadata_id);
+        }
+      }
+    }
     RETURN_IF_ERROR(SetGpuOptions(executor_settings_, gpu_options));
-    ASSIGN_OR_RETURN(std::string metadata_id,
-                     GetFileCacheIdentifier(model_path));
     RETURN_IF_ERROR(SetGpuCacheOptions(
-        weight_cache_file, program_cache_file,
-        absl::StrCat(model_basename,
-                     AudioExecutorSettings::kStreamingEncoderName, "_",
-                     metadata_id),
+        weight_cache_file, program_cache_file, cache_key,
         /*logging_prefix=*/AudioExecutorSettings::kStreamingEncoderName,
         /*cache_compiled_shaders_only=*/false, gpu_options));
     options.SetHardwareAccelerators(litert::HwAccelerators::kGpu);
   } else if (executor_settings_.GetBackend() == Backend::CPU) {
     LITERT_ASSIGN_OR_RETURN(auto& cpu_options, options.GetCpuOptions());
     RETURN_IF_ERROR(SetCpuOptions(executor_settings_, cpu_options));
-
     RETURN_IF_ERROR(SetCpuCacheOptions(
         weight_cache_file, AudioExecutorSettings::kEncoderName, cpu_options));
-
     options.SetHardwareAccelerators(litert::HwAccelerators::kCpu);
 #if !defined(LITERT_DISABLE_NPU)
   } else if (executor_settings_.GetBackend() == Backend::NPU) {
@@ -593,23 +610,37 @@ absl::Status AudioLiteRtCompiledModelExecutor::AudioAdapter::Initialize() {
       /*check_and_clean=*/true);
   if (executor_settings_.GetBackend() == Backend::GPU) {
     LITERT_ASSIGN_OR_RETURN(auto& gpu_options, options.GetGpuOptions());
-    ASSIGN_OR_RETURN(auto model_path,
-                     executor_settings_.GetModelAssets().GetPath());
-    absl::string_view model_basename = Basename(model_path);
-    auto program_cache_file = executor_settings_.GetProgramCacheFile(
+    absl::string_view model_basename;
+    absl::StatusOr<
+        std::variant<std::string, std::shared_ptr<litert::lm::ScopedFile>>>
+        program_cache_file, weight_cache_file;
+    std::string cache_key;
+    // Check if cache is explicitly disabled.
+    if (executor_settings_.GetCacheDir() != ":nocache") {
+      auto model_path =
+          executor_settings_.GetModelAssets().GetPath().value_or("");
+      model_basename = Basename(model_path);
+      program_cache_file = executor_settings_.GetProgramCacheFile(
         absl::StrCat(AudioExecutorSettings::kAdapterName,
                      ExecutorSettingsBase::kMlDriftCacheSuffix),
         /*check_and_clean=*/true);
-    auto weight_cache_file = executor_settings_.GetWeightCacheFile(
+      weight_cache_file = executor_settings_.GetWeightCacheFile(
         absl::StrCat(AudioExecutorSettings::kAdapterName,
                      ExecutorSettingsBase::kMlDriftCacheSuffix),
         /*check_and_clean=*/true);
-    ASSIGN_OR_RETURN(std::string metadata_id,
-                     GetFileCacheIdentifier(model_path));
+      std::string metadata_id;
+      if (!model_path.empty()) {
+        ASSIGN_OR_RETURN(metadata_id, GetFileCacheIdentifier(model_path));
+        if (program_cache_file.ok() || weight_cache_file.ok()) {
+          // Only build the cache key if cache files are used.
+          cache_key = absl::StrCat(model_basename,
+                                  AudioExecutorSettings::kAdapterName, "_",
+                                  metadata_id);
+        }
+      }
+    }
     RETURN_IF_ERROR(SetGpuCacheOptions(
-        weight_cache_file, program_cache_file,
-        absl::StrCat(model_basename, AudioExecutorSettings::kAdapterName, "_",
-                     metadata_id),
+        weight_cache_file, program_cache_file, cache_key,
         /*logging_prefix=*/AudioExecutorSettings::kAdapterName,
         /*cache_compiled_shaders_only=*/false, gpu_options));
 

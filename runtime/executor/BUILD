@@ -110,6 +110,7 @@ cc_test(
         "//runtime/util:file_data_stream",
         "//runtime/util:file_util",
         "//runtime/util:memory_mapped_file",
+        "//runtime/util:scoped_file",
         "//runtime/util:test_utils",
     ],
 )

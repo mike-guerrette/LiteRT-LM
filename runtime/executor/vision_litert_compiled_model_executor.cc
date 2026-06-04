@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
@@ -42,6 +43,7 @@
 #include "litert/cc/litert_tensor_buffer_types.h"  // from @litert
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/vision_executor_utils.h"
+#include "runtime/util/scoped_file.h"
 #if !defined(LITERT_DISABLE_NPU)
 #include "litert/cc/options/litert_google_tensor_options.h"  // from @litert
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert
@@ -237,23 +239,35 @@ absl::Status VisionLiteRtCompiledModelExecutor::VisionEncoder::Initialize() {
     case Backend::GPU: {
       // TODO: b/403132820 - Add accelerator compilation options for ML_DRIFT.
       LITERT_ASSIGN_OR_RETURN(auto& gpu_options, options.GetGpuOptions());
-      ASSIGN_OR_RETURN(auto model_path,
-                       vision_executor_settings_.GetModelAssets().GetPath());
-      absl::string_view model_basename = Basename(model_path);
-      LITERT_ASSIGN_OR_RETURN(std::string metadata_id,
-                              GetFileCacheIdentifier(model_path));
-      std::string cache_key =
-          absl::StrCat(model_basename, VisionExecutorSettings::kEncoderName,
-                       "_", metadata_id);
-      ABSL_LOG(INFO) << "Vision cache key: " << cache_key;
-      auto program_cache_file = vision_executor_settings_.GetProgramCacheFile(
+      std::string model_basename;
+      absl::StatusOr<
+          std::variant<std::string, std::shared_ptr<litert::lm::ScopedFile>>>
+          program_cache_file, weight_cache_file;
+      absl::string_view metadata_id;
+      std::string cache_key;
+      // Check if cache is explicitly disabled.
+      if (vision_executor_settings_.GetCacheDir() != ":nocache") {
+        auto model_path =
+            vision_executor_settings_.GetModelAssets().GetPath().value_or("");
+        model_basename = Basename(model_path);
+        program_cache_file = vision_executor_settings_.GetProgramCacheFile(
           absl::StrCat(VisionExecutorSettings::kEncoderName,
                        ExecutorSettingsBase::kMlDriftCacheSuffix),
           /*check_and_clean=*/true);
-      auto weight_cache_file = vision_executor_settings_.GetWeightCacheFile(
+        weight_cache_file = vision_executor_settings_.GetWeightCacheFile(
           absl::StrCat(VisionExecutorSettings::kEncoderName,
                        ExecutorSettingsBase::kMlDriftCacheSuffix),
           /*check_and_clean=*/true);
+        if (!model_path.empty()) {
+          ASSIGN_OR_RETURN(metadata_id, GetFileCacheIdentifier(model_path));
+          if (program_cache_file.ok() || weight_cache_file.ok()) {
+            // Only build the cache key if cache files are used.
+            cache_key = absl::StrCat(model_basename,
+                                    VisionExecutorSettings::kEncoderName, "_",
+                                    metadata_id);
+          }
+        }
+      }
       RETURN_IF_ERROR(SetGpuOptions(vision_executor_settings_, gpu_options));
       RETURN_IF_ERROR(SetGpuCacheOptions(
           weight_cache_file, program_cache_file, cache_key,
@@ -328,21 +342,35 @@ absl::Status VisionLiteRtCompiledModelExecutor::VisionAdapter::Initialize() {
     }
     case Backend::GPU: {
       LITERT_ASSIGN_OR_RETURN(auto& gpu_options, options.GetGpuOptions());
-      LITERT_RETURN_IF_ERROR(
-          SetGpuOptions(vision_executor_settings_, gpu_options));
-      ASSIGN_OR_RETURN(auto model_path,
-                       vision_executor_settings_.GetModelAssets().GetPath());
-      absl::string_view model_basename = Basename(model_path);
-      auto program_cache_file = vision_executor_settings_.GetProgramCacheFile(
-          absl::StrCat(VisionExecutorSettings::kAdapterName,
-                       ExecutorSettingsBase::kMlDriftCacheSuffix),
-          /*check_and_clean=*/true);
-      auto weight_cache_file = vision_executor_settings_.GetWeightCacheFile(
-          absl::StrCat(VisionExecutorSettings::kAdapterName,
-                       ExecutorSettingsBase::kMlDriftCacheSuffix),
-          /*check_and_clean=*/true);
-      ASSIGN_OR_RETURN(std::string metadata_id,
-                       GetFileCacheIdentifier(model_path));
+      std::string model_basename;
+      absl::StatusOr<
+          std::variant<std::string, std::shared_ptr<litert::lm::ScopedFile>>>
+          program_cache_file, weight_cache_file;
+      absl::string_view metadata_id;
+      std::string cache_key;
+      // Check if cache is explicitly disabled.
+      if (vision_executor_settings_.GetCacheDir() != ":nocache") {
+        auto model_path =
+            vision_executor_settings_.GetModelAssets().GetPath().value_or("");
+        model_basename = Basename(model_path);
+        program_cache_file = vision_executor_settings_.GetProgramCacheFile(
+            absl::StrCat(VisionExecutorSettings::kAdapterName,
+                         ExecutorSettingsBase::kMlDriftCacheSuffix),
+            /*check_and_clean=*/true);
+        weight_cache_file = vision_executor_settings_.GetWeightCacheFile(
+            absl::StrCat(VisionExecutorSettings::kAdapterName,
+                         ExecutorSettingsBase::kMlDriftCacheSuffix),
+            /*check_and_clean=*/true);
+        if (!model_path.empty()) {
+          ASSIGN_OR_RETURN(metadata_id, GetFileCacheIdentifier(model_path));
+          if (program_cache_file.ok() || weight_cache_file.ok()) {
+            // Only build the cache key if cache files are used.
+            cache_key = absl::StrCat(model_basename,
+                                    VisionExecutorSettings::kAdapterName, "_",
+                                    metadata_id);
+          }
+        }
+      }
       RETURN_IF_ERROR(SetGpuCacheOptions(
           weight_cache_file, program_cache_file,
           absl::StrCat(model_basename, VisionExecutorSettings::kAdapterName,
