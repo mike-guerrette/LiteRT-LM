@@ -57,6 +57,14 @@ public class Conversation {
     return handle != nil
   }
 
+  /// The number of tokens currently held in the conversation's KV cache
+  /// (prefill + decode). Returns 0 if the conversation is not alive or the
+  /// runtime reports a failure.
+  public var tokenCount: Int {
+    guard let handle = handle else { return 0 }
+    return Int(max(0, litert_lm_conversation_get_token_count(handle)))
+  }
+
   init(handle: CConversationHandle, toolManager: ToolManager) {
     self.handle = handle
     self.toolManager = toolManager
